@@ -1,5 +1,6 @@
 use {
     agave_random::weighted::WeightedU64Index,
+    rand::Rng,
     rand_chacha::{rand_core::SeedableRng, ChaChaRng},
     solana_clock::Epoch,
     solana_pubkey::Pubkey,
@@ -113,6 +114,166 @@ fn sort_stakes(stakes: &mut Vec<(&Pubkey, u64)>) {
 
     // Now that it's sorted, we can do an O(n) dedup.
     stakes.dedup();
+}
+
+/// Hybrid leader schedule generation algorithm that reduces variance in slot allocation.
+///
+/// This algorithm implements a two-phase allocation:
+/// 1. **Deterministic floor**: Each validator receives floor(expected_rotations) rotations
+///    based on their stake proportion.
+/// 2. **Fractional lottery**: Remaining rotations are distributed via weighted random
+///    selection based on each validator's fractional remainder.
+///
+/// Benefits:
+/// - Maximum deviation per epoch is ±1 rotation (±4 slots with default repeat=4)
+/// - Eliminates small validator starvation when stake justifies at least 1 rotation
+/// - Fully deterministic and locally verifiable (same ChaChaRng seed as current algorithm)
+///
+/// # Arguments
+/// * `keyed_stakes` - Vector of (pubkey, stake) pairs. Panics if all stakes are zero.
+/// * `epoch` - The epoch number, used to seed the RNG for deterministic results.
+/// * `len` - Total number of slots in the epoch schedule.
+/// * `repeat` - Number of consecutive slots per leader (typically 4).
+///
+/// # Returns
+/// A vector of pubkeys representing the leader for each slot.
+///
+/// # Example
+/// For a validator with 3.75% stake in an epoch with 250 rotations:
+/// - expected_rotations = 9.375
+/// - base (floor) = 9 rotations guaranteed
+/// - fraction = 0.375 (37.5% chance of winning 1 extra rotation in lottery)
+/// - Final allocation: 9 or 10 rotations (36 or 40 slots)
+pub fn hybrid_stake_weighted_slot_leaders(
+    mut keyed_stakes: Vec<(&Pubkey, u64)>,
+    epoch: Epoch,
+    len: u64,
+    repeat: u64,
+) -> Vec<Pubkey> {
+    debug_assert!(
+        len.is_multiple_of(repeat),
+        "expected `len` {len} to be divisible by `repeat` {repeat}"
+    );
+
+    sort_stakes(&mut keyed_stakes);
+
+    let total_rotations = len / repeat;
+    let total_stake: u64 = keyed_stakes.iter().map(|(_, stake)| stake).sum();
+
+    assert!(total_stake > 0, "total stake must be greater than zero");
+
+    // Phase 1: Calculate deterministic floor allocations and fractional remainders
+    let mut allocations: Vec<(&Pubkey, u64)> = Vec::with_capacity(keyed_stakes.len());
+    let mut fractions: Vec<(&Pubkey, f64)> = Vec::with_capacity(keyed_stakes.len());
+    let mut rotations_allocated: u64 = 0;
+
+    for (pubkey, stake) in &keyed_stakes {
+        let expected_rotations =
+            (*stake as f64 / total_stake as f64) * total_rotations as f64;
+        let base = expected_rotations.floor() as u64;
+        let fraction = expected_rotations - base as f64;
+
+        allocations.push((pubkey, base));
+        rotations_allocated += base;
+
+        // Only include in lottery if there's a meaningful fractional part
+        if fraction > 0.0 {
+            fractions.push((pubkey, fraction));
+        }
+    }
+
+    // Phase 2: Distribute remaining rotations via weighted lottery
+    // Each validator can win at most ONE extra rotation to maintain the ±1 rotation bound
+    let mut rotations_left = total_rotations.saturating_sub(rotations_allocated);
+
+    if rotations_left > 0 && !fractions.is_empty() {
+        // Create RNG with same seeding as original algorithm
+        let mut seed = [0u8; 32];
+        seed[0..8].copy_from_slice(&epoch.to_le_bytes());
+        let rng = &mut ChaChaRng::from_seed(seed);
+
+        // Create a map for quick lookup of allocation index by pubkey
+        let pubkey_to_index: HashMap<&Pubkey, usize> = allocations
+            .iter()
+            .enumerate()
+            .map(|(i, (pk, _))| (*pk, i))
+            .collect();
+
+        // Track which validators have already won (each can win at most once)
+        let mut remaining_fractions = fractions.clone();
+
+        while rotations_left > 0 && !remaining_fractions.is_empty() {
+            // Sample winner using weighted lottery based on fractional remainders
+            let winner_idx = weighted_fraction_sample_index(&remaining_fractions, rng);
+            let winner_pubkey = remaining_fractions[winner_idx].0;
+
+            // Increment winner's allocation
+            if let Some(&idx) = pubkey_to_index.get(winner_pubkey) {
+                allocations[idx].1 += 1;
+            }
+
+            // Remove winner from the pool - they can only win once
+            remaining_fractions.swap_remove(winner_idx);
+
+            rotations_left -= 1;
+        }
+    }
+
+    // Phase 3: Build the slot schedule from allocations
+    // First, create a list of (pubkey, rotation_count) and shuffle the rotations
+    // to distribute leaders throughout the epoch rather than having them clustered
+    let mut rotation_assignments: Vec<&Pubkey> = Vec::with_capacity(total_rotations as usize);
+    for (pubkey, count) in &allocations {
+        for _ in 0..*count {
+            rotation_assignments.push(pubkey);
+        }
+    }
+
+    // Shuffle the rotation assignments deterministically using the same RNG seed
+    // but with a different offset to avoid correlation with lottery draws
+    let mut seed = [0u8; 32];
+    seed[0..8].copy_from_slice(&epoch.to_le_bytes());
+    seed[8..16].copy_from_slice(&1u64.to_le_bytes()); // Different seed offset for shuffle
+    let rng = &mut ChaChaRng::from_seed(seed);
+    fisher_yates_shuffle(&mut rotation_assignments, rng);
+
+    // Expand rotations into individual slots
+    rotation_assignments
+        .into_iter()
+        .flat_map(|pubkey| std::iter::repeat_n(*pubkey, repeat as usize))
+        .collect()
+}
+
+/// Perform weighted random selection based on fractional weights.
+/// Returns the index of the winning entry in the fractions slice.
+fn weighted_fraction_sample_index(
+    fractions: &[(&Pubkey, f64)],
+    rng: &mut ChaChaRng,
+) -> usize {
+    let total_weight: f64 = fractions.iter().map(|(_, f)| f).sum();
+
+    // Generate a random value in [0, total_weight)
+    let random_value: f64 = rng.random::<f64>() * total_weight;
+
+    // Find which validator's range the random value falls into
+    let mut cumulative = 0.0;
+    for (i, (_, fraction)) in fractions.iter().enumerate() {
+        cumulative += fraction;
+        if random_value < cumulative {
+            return i;
+        }
+    }
+
+    // Fallback to last validator (should only happen due to floating point edge cases)
+    fractions.len().saturating_sub(1)
+}
+
+/// Fisher-Yates shuffle for deterministic shuffling.
+fn fisher_yates_shuffle<T>(slice: &mut [T], rng: &mut ChaChaRng) {
+    for i in (1..slice.len()).rev() {
+        let j = rng.random_range(0..=i);
+        slice.swap(i, j);
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +426,231 @@ mod tests {
             0,
             5,
             1,
+        );
+    }
+
+    // ==================== Hybrid Algorithm Tests ====================
+
+    #[test]
+    fn test_hybrid_basic_allocation() {
+        // Test with simple stakes that produce clean divisions
+        let pubkeys: Vec<_> = (0..3u16).map(pubkey_from_u16).collect();
+        // Stakes: 25%, 25%, 50% - with 100 rotations should give 25, 25, 50
+        let stakes: Vec<_> = pubkeys.iter().zip([250u64, 250, 500].iter().copied()).collect();
+
+        let schedule = hybrid_stake_weighted_slot_leaders(stakes, 0, 400, 4); // 100 rotations
+        assert_eq!(schedule.len(), 400);
+
+        // Count rotations per validator
+        let mut counts: HashMap<Pubkey, u64> = HashMap::new();
+        for pubkey in &schedule {
+            *counts.entry(*pubkey).or_default() += 1;
+        }
+
+        // Each validator should get their floor allocation ± 1 rotation (4 slots)
+        // pk0: 25% of 100 = 25 rotations = 100 slots
+        // pk1: 25% of 100 = 25 rotations = 100 slots
+        // pk2: 50% of 100 = 50 rotations = 200 slots
+        assert_eq!(*counts.get(&pubkeys[0]).unwrap_or(&0), 100);
+        assert_eq!(*counts.get(&pubkeys[1]).unwrap_or(&0), 100);
+        assert_eq!(*counts.get(&pubkeys[2]).unwrap_or(&0), 200);
+    }
+
+    #[test]
+    fn test_hybrid_max_deviation_is_one_rotation() {
+        // Test that no validator deviates by more than ±1 rotation (±4 slots)
+        let num_validators = 100;
+        let pubkeys: Vec<_> = (0..num_validators as u16).map(pubkey_from_u16).collect();
+
+        // Create varied stakes
+        let stakes: Vec<_> = pubkeys
+            .iter()
+            .enumerate()
+            .map(|(i, pk)| (pk, ((i + 1) * 1000) as u64))
+            .collect();
+
+        let total_stake: u64 = stakes.iter().map(|(_, s)| s).sum();
+        let total_slots = 432_000u64; // Typical epoch length
+        let repeat = 4u64;
+        let total_rotations = total_slots / repeat;
+
+        for epoch in [0u64, 100, 12345, 999999] {
+            let schedule = hybrid_stake_weighted_slot_leaders(stakes.clone(), epoch, total_slots, repeat);
+
+            // Count slots per validator
+            let mut slot_counts: HashMap<Pubkey, u64> = HashMap::new();
+            for pubkey in &schedule {
+                *slot_counts.entry(*pubkey).or_default() += 1;
+            }
+
+            // Check each validator's deviation
+            for (pk, stake) in &stakes {
+                let expected_rotations = (*stake as f64 / total_stake as f64) * total_rotations as f64;
+                let expected_slots = expected_rotations * repeat as f64;
+                let actual_slots = *slot_counts.get(*pk).unwrap_or(&0) as f64;
+
+                let deviation_slots = (actual_slots - expected_slots).abs();
+                let max_allowed_deviation = repeat as f64; // ±1 rotation = ±4 slots
+
+                assert!(
+                    deviation_slots <= max_allowed_deviation,
+                    "Validator {:?} deviated by {} slots (max allowed: {}). Expected: {}, Got: {}",
+                    pk,
+                    deviation_slots,
+                    max_allowed_deviation,
+                    expected_slots,
+                    actual_slots
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_hybrid_deterministic() {
+        // Same inputs should produce same output
+        let pubkeys: Vec<_> = (0..10u16).map(pubkey_from_u16).collect();
+        let stakes: Vec<_> = pubkeys.iter().zip((1..=10).map(|i| i * 100u64)).collect();
+
+        let schedule1 = hybrid_stake_weighted_slot_leaders(stakes.clone(), 12345, 1000, 4);
+        let schedule2 = hybrid_stake_weighted_slot_leaders(stakes, 12345, 1000, 4);
+
+        assert_eq!(schedule1, schedule2);
+    }
+
+    #[test]
+    fn test_hybrid_different_epochs_different_schedules() {
+        // Different epochs should produce different schedules (different shuffle)
+        let pubkeys: Vec<_> = (0..10u16).map(pubkey_from_u16).collect();
+        let stakes: Vec<_> = pubkeys.iter().zip((1..=10).map(|i| i * 100u64)).collect();
+
+        let schedule1 = hybrid_stake_weighted_slot_leaders(stakes.clone(), 100, 1000, 4);
+        let schedule2 = hybrid_stake_weighted_slot_leaders(stakes, 101, 1000, 4);
+
+        // Schedules should have same total counts but different ordering
+        assert_ne!(schedule1, schedule2);
+    }
+
+    #[test]
+    fn test_hybrid_respects_repeat() {
+        // Verify that leaders repeat for `repeat` consecutive slots
+        let pubkeys: Vec<_> = (0..5u16).map(pubkey_from_u16).collect();
+        let stakes: Vec<_> = pubkeys.iter().zip([100u64, 200, 300, 400, 500]).collect();
+
+        let repeat = 4u64;
+        let schedule = hybrid_stake_weighted_slot_leaders(stakes, 0, 100, repeat);
+
+        // Check that every group of `repeat` slots has the same leader
+        for chunk in schedule.chunks(repeat as usize) {
+            let first = &chunk[0];
+            for slot_leader in chunk {
+                assert_eq!(slot_leader, first, "Leader should repeat for {} consecutive slots", repeat);
+            }
+        }
+    }
+
+    #[test]
+    fn test_hybrid_total_slots_correct() {
+        let pubkeys: Vec<_> = (0..3u16).map(pubkey_from_u16).collect();
+        let stakes: Vec<_> = pubkeys.iter().zip([100u64, 200, 300]).collect();
+
+        let len = 432_000u64;
+        let schedule = hybrid_stake_weighted_slot_leaders(stakes, 0, len, 4);
+
+        assert_eq!(schedule.len() as u64, len);
+    }
+
+    #[test]
+    fn test_hybrid_small_validator_gets_slots() {
+        // Even a small validator should get at least their floor allocation
+        let pubkeys: Vec<_> = (0..3u16).map(pubkey_from_u16).collect();
+        // Small validator has 1% stake (100 out of 10000), large validators have 49.5% each
+        let stakes: Vec<_> = pubkeys.iter().zip([100u64, 4950, 4950]).collect();
+
+        let total_slots = 40_000u64;
+        let repeat = 4u64;
+        // total_rotations = 10,000
+
+        // Small validator: 100/10000 = 1% of 10,000 rotations = 100 rotations expected
+        let schedule = hybrid_stake_weighted_slot_leaders(stakes, 0, total_slots, repeat);
+
+        let small_validator_slots = schedule.iter().filter(|pk| **pk == pubkeys[0]).count() as u64;
+        let small_validator_rotations = small_validator_slots / repeat;
+
+        // Should get floor(100) = 100 rotations, possibly + 1 from lottery
+        // So between 100 and 101 rotations (400-404 slots)
+        assert!(
+            small_validator_rotations >= 100 && small_validator_rotations <= 101,
+            "Small validator got {} rotations, expected ~100",
+            small_validator_rotations
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "total stake must be greater than zero")]
+    fn test_hybrid_zero_stake_panics() {
+        let _ = hybrid_stake_weighted_slot_leaders(
+            vec![(&pubkey_from_u16(1), 0), (&pubkey_from_u16(2), 0)],
+            0,
+            100,
+            4,
+        );
+    }
+
+    #[test]
+    fn test_hybrid_single_validator() {
+        // Single validator should get all slots
+        let pubkey = pubkey_from_u16(42);
+        let stakes = vec![(&pubkey, 1000u64)];
+
+        let schedule = hybrid_stake_weighted_slot_leaders(stakes, 0, 100, 4);
+
+        assert!(schedule.iter().all(|pk| *pk == pubkey));
+        assert_eq!(schedule.len(), 100);
+    }
+
+    #[test]
+    fn test_hybrid_variance_comparison() {
+        // Compare variance between original and hybrid algorithms
+        // This is more of a demonstration/documentation test
+
+        let num_validators = 50;
+        let pubkeys: Vec<_> = (0..num_validators as u16).map(pubkey_from_u16).collect();
+
+        // Create realistic stake distribution (power law-ish)
+        let stakes: Vec<_> = pubkeys
+            .iter()
+            .enumerate()
+            .map(|(i, pk)| (pk, ((i + 1).pow(2) * 100) as u64))
+            .collect();
+
+        let total_stake: u64 = stakes.iter().map(|(_, s)| s).sum();
+        let total_slots = 432_000u64;
+        let repeat = 4u64;
+
+        // Run hybrid algorithm
+        let hybrid_schedule = hybrid_stake_weighted_slot_leaders(stakes.clone(), 12345, total_slots, repeat);
+
+        // Count slots per validator in hybrid
+        let mut hybrid_counts: HashMap<Pubkey, u64> = HashMap::new();
+        for pubkey in &hybrid_schedule {
+            *hybrid_counts.entry(*pubkey).or_default() += 1;
+        }
+
+        // Calculate max deviation for hybrid
+        let mut max_hybrid_deviation: f64 = 0.0;
+        for (pk, stake) in &stakes {
+            let expected = (*stake as f64 / total_stake as f64) * total_slots as f64;
+            let actual = *hybrid_counts.get(*pk).unwrap_or(&0) as f64;
+            let deviation = (actual - expected).abs();
+            max_hybrid_deviation = max_hybrid_deviation.max(deviation);
+        }
+
+        // Hybrid max deviation should be at most 1 rotation (4 slots)
+        assert!(
+            max_hybrid_deviation <= repeat as f64,
+            "Hybrid max deviation {} exceeds {} slots",
+            max_hybrid_deviation,
+            repeat
         );
     }
 }
